@@ -177,9 +177,9 @@ type WatchEntry struct {
 	Cloned, Total int
 }
 
-// WatchEntries lists every synced group (including parent groups) and project
+// WatchEntries lists every indexed group (including parent groups) and project
 // with its watch status, plus watch list entries the inventory does not have
-// yet. Hosts that have not been synced are skipped.
+// yet. Hosts that have not been indexed are skipped.
 func (c Config) WatchEntries() ([]WatchEntry, error) {
 	remotes, err := c.Remotes()
 	if err != nil {
@@ -234,7 +234,7 @@ func (c Config) WatchEntries() ([]WatchEntry, error) {
 		}
 	}
 
-	// keep watch list entries that are not synced yet, so they can be removed
+	// keep watch list entries that are not indexed yet, so they can be removed
 	targets, err := c.WatchTargets()
 	if err != nil {
 		return nil, err

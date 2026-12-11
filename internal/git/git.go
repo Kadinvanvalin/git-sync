@@ -1,11 +1,14 @@
 package git
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/kadinvanvalin/git-sync/internal/executor"
 )
@@ -89,21 +92,77 @@ func (g *Git) CloneRepo(repo GitRepo) error {
 	}
 	target := filepath.Join(home, repo.Host, repo.Slug, repo.RepoName)
 	source := fmt.Sprintf("git@%s:%s/%s.git", repo.Host, repo.Slug, repo.RepoName)
-	if _, err := g.executor.Run("git", "clone", source, target); err != nil {
+	if _, err := g.executor.Run("git", "-c", sharedSSH, "clone", source, target); err != nil {
 		return err
 	}
-	// wrapper.sh looks for this line to change directory
-	fmt.Printf("cd %s\n", target)
-	return nil
+	return g.CloneWiki(repo)
 }
 
-func (g *Git) Push() error {
-	stdout, err := g.executor.Run("git", "push")
+// WikiPath is where CloneWiki puts the repo's wiki: inside the clone, at wiki/.
+func WikiPath(repo GitRepo) (string, error) {
+	path, err := ClonePath(repo)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(path, "wiki"), nil
+}
+
+func WikiSource(repo GitRepo) string {
+	return fmt.Sprintf("git@%s:%s/%s.wiki.git", repo.Host, repo.Slug, repo.RepoName)
+}
+
+func HasWiki(repo GitRepo) bool {
+	path, err := WikiPath(repo)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(path, ".git"))
+	return err == nil && info.IsDir()
+}
+
+// CloneWiki clones the repo's wiki into wiki/ and hides it from the parent
+// repo via .git/info/exclude. A missing wiki (disabled, or no pages yet) is
+// not an error.
+func (g *Git) CloneWiki(repo GitRepo) error {
+	if HasWiki(repo) {
+		return nil
+	}
+	target, err := WikiPath(repo)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Pushing: %s\n", stdout)
-	return nil
+	name := repo.Host + "/" + repo.Slug + "/" + repo.RepoName
+	if _, err := g.executor.Run("git", "-c", sharedSSH, "clone", WikiSource(repo), target); err != nil {
+		fmt.Printf("no wiki for %s, skipping\n", name)
+		return nil
+	}
+	fmt.Printf("cloned wiki for %s\n", name)
+	return g.excludeWiki(filepath.Dir(target))
+}
+
+// excludeWiki adds wiki/ to the clone's .git/info/exclude if it is not there.
+func (g *Git) excludeWiki(clone string) error {
+	path := filepath.Join(clone, ".git", "info", "exclude")
+	if _, dryrun := g.executor.(executor.Debug); dryrun {
+		fmt.Printf("would add wiki/ to %s\n", path)
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line = strings.TrimSpace(line); line == "wiki/" || line == "/wiki/" || line == "wiki" || line == "/wiki" {
+			return nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if len(raw) > 0 && !strings.HasSuffix(string(raw), "\n") {
+		raw = append(raw, '\n')
+	}
+	return os.WriteFile(path, append(raw, "/wiki/\n"...), 0o644)
 }
 
 func (g *Git) Remote() error {
@@ -129,48 +188,6 @@ func (g *Git) RemoteURL() (string, error) {
 		return "", err
 	}
 	return WebURL(repo), nil
-}
-
-func (g *Git) Commit(message string) error {
-	trunk, err := g.findTrunk()
-	if err != nil {
-		return err
-	}
-	if _, err := g.executor.Run("git", "fetch", "origin", trunk); err != nil {
-		return err
-	}
-	lastSharedCommit, err := g.executor.Run("git", "merge-base", "HEAD", "origin/"+trunk)
-	if err != nil {
-		return err
-	}
-	lastCommitTrunk, err := g.executor.Run("git", "rev-parse", "origin/"+trunk)
-	if err != nil {
-		return err
-	}
-	if lastSharedCommit != lastCommitTrunk {
-		return fmt.Errorf("HEAD does not contain the latest origin/%s, pull first", trunk)
-	}
-
-	fmt.Printf("git commit -m %s\n", message)
-	_, err = g.executor.Run("git", "commit", "-m", message)
-	return err
-}
-
-func (g *Git) Status() (string, error) {
-	return g.executor.Run("git", "status")
-}
-
-func (g *Git) findTrunk() (string, error) {
-	possibleTrunks := []string{"main", "master"}
-	for _, trunk := range possibleTrunks {
-		if g.executor.Success("git", "show-ref", "--verify", "refs/heads/"+trunk) {
-			return trunk, nil
-		}
-	}
-	return "", fmt.Errorf(
-		"something happened while looking for trunk: %v. Some assumptions: remote is origin, we don't use master AND main, one is trunk",
-		possibleTrunks,
-	)
 }
 
 func WebURL(repo GitRepo) string {
@@ -208,14 +225,85 @@ func (g *Git) UnsavedWork(dir string) (string, error) {
 		{"commits not pushed to any remote", []string{"log", "--branches", "--not", "--remotes", "--oneline"}},
 		{"stashed changes", []string{"stash", "list"}},
 	}
-	for _, check := range checks {
-		out, err := g.executor.Run("git", append([]string{"-C", dir}, check.args...)...)
-		if err != nil {
-			return "", err
-		}
-		if strings.TrimSpace(out) != "" {
-			return check.reason, nil
+	wiki := filepath.Join(dir, "wiki")
+	dirs := []struct{ prefix, path string }{{"", dir}}
+	if info, err := os.Stat(filepath.Join(wiki, ".git")); err == nil && info.IsDir() {
+		dirs = append(dirs, struct{ prefix, path string }{"wiki: ", wiki})
+	}
+	for _, d := range dirs {
+		for _, check := range checks {
+			out, err := g.executor.Run("git", append([]string{"-C", d.path}, check.args...)...)
+			if err != nil {
+				return "", err
+			}
+			if strings.TrimSpace(out) != "" {
+				return d.prefix + check.reason, nil
+			}
 		}
 	}
 	return "", nil
+}
+
+// sharedSSH makes every git call reuse one SSH connection per host, so
+// fetching many repos costs one handshake instead of one per repo — hosts
+// rate limit bursts of new connections. The connection lingers briefly
+// after the last use. The socket lives in /tmp because macOS's $TMPDIR is
+// too long for a unix socket path.
+const sharedSSH = "core.sshCommand=ssh -o ControlMaster=auto -o ControlPath=/tmp/gits-ssh-%C -o ControlPersist=60"
+
+// Fetch updates the remote-tracking branches of the clone at dir.
+func (g *Git) Fetch(dir string) error {
+	_, err := g.executor.Run("git", "-C", dir, "-c", sharedSSH, "fetch", "--quiet", "origin")
+	return err
+}
+
+// DefaultBranch returns the remote-tracking ref of the clone's default
+// branch, e.g. origin/main.
+func (g *Git) DefaultBranch(dir string) (string, error) {
+	if out, err := g.executor.Run("git", "-C", dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil {
+		if ref := strings.TrimSpace(out); ref != "" {
+			return ref, nil
+		}
+	}
+	for _, branch := range []string{"main", "master"} {
+		if g.executor.Success("git", "-C", dir, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+branch) {
+			return "origin/" + branch, nil
+		}
+	}
+	return "", errors.New("could not find the default branch (no origin/HEAD, origin/main or origin/master)")
+}
+
+type Commit struct {
+	Hash    string
+	Author  string
+	When    string
+	Subject string
+}
+
+// RecentCommits lists the non-merge commits on ref newer than since.
+func (g *Git) RecentCommits(dir, ref string, since time.Time) ([]Commit, error) {
+	out, err := g.executor.Run("git", "-C", dir, "log", ref,
+		"--since="+since.Format(time.RFC3339), "--no-merges",
+		"--format=%h%x1f%an%x1f%cr%x1f%s")
+	if err != nil {
+		return nil, err
+	}
+	var commits []Commit
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.SplitN(line, "\x1f", 4)
+		if len(fields) != 4 {
+			continue
+		}
+		commits = append(commits, Commit{Hash: fields[0], Author: fields[1], When: fields[2], Subject: fields[3]})
+	}
+	return commits, nil
+}
+
+// Show returns the commit body (the subject is printed already), a diffstat and the patch.
+func (g *Git) Show(dir, hash string, color bool) (string, error) {
+	colorFlag := "--color=never"
+	if color {
+		colorFlag = "--color=always"
+	}
+	return g.executor.Run("git", "-C", dir, "show", colorFlag, "--format=%b", "--stat", "--patch", hash)
 }

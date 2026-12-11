@@ -122,7 +122,7 @@ func (c Config) Inventory() (map[string]InventoryGroups, error) {
 }
 
 // readInventory returns an error wrapping fs.ErrNotExist when the host has
-// not been synced yet.
+// not been indexed yet.
 func readInventory(host string) (InventoryGroups, error) {
 	path, err := inventoryPathFor(host)
 	if err != nil {
