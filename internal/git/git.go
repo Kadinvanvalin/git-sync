@@ -257,6 +257,95 @@ func (g *Git) Fetch(dir string) error {
 	return err
 }
 
+// FastForward brings the checked-out default branch of the clone at dir up
+// to its remote-tracking ref (e.g. origin/main). It only acts when that branch
+// is checked out, the working tree is clean and the update is a fast-forward;
+// otherwise it leaves the clone alone and says why in skipped. pulled is the
+// number of commits the branch moved.
+func (g *Git) FastForward(dir, ref string) (pulled int, skipped string, err error) {
+	local := strings.TrimPrefix(ref, "origin/")
+	out, err := g.executor.Run("git", "-C", dir, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil {
+		return 0, "detached HEAD", nil
+	}
+	if branch := strings.TrimSpace(out); branch != local {
+		return 0, "on branch " + branch + ", not " + local, nil
+	}
+	if out, err := g.executor.Run("git", "-C", dir, "status", "--porcelain", "--untracked-files=no"); err != nil {
+		return 0, "", err
+	} else if strings.TrimSpace(out) != "" {
+		return 0, "uncommitted changes", nil
+	}
+	out, err = g.executor.Run("git", "-C", dir, "rev-list", "--left-right", "--count", "HEAD..."+ref)
+	if err != nil {
+		return 0, "", err
+	}
+	var ahead, behind int
+	if _, err := fmt.Sscan(out, &ahead, &behind); err != nil {
+		return 0, "", fmt.Errorf("could not read rev-list output %q: %w", strings.TrimSpace(out), err)
+	}
+	if ahead > 0 {
+		return 0, fmt.Sprintf("%s has %d local %s not on %s", local, ahead, pluralCommits(ahead), ref), nil
+	}
+	if behind == 0 {
+		return 0, "", nil
+	}
+	if _, err := g.executor.Run("git", "-C", dir, "merge", "--ff-only", "--quiet", ref); err != nil {
+		return 0, "", err
+	}
+	return behind, "", nil
+}
+
+// ForceStatus describes what ForceReset would throw away in the clone at
+// dir: the branch and working tree status, plus any commits on the local
+// default branch that are not on ref.
+func (g *Git) ForceStatus(dir, ref string) (string, error) {
+	out, err := g.executor.Run("git", "-C", dir, "status", "--short", "--branch", "--untracked-files=all")
+	if err != nil {
+		return "", err
+	}
+	local := strings.TrimPrefix(ref, "origin/")
+	if g.executor.Success("git", "-C", dir, "show-ref", "--verify", "--quiet", "refs/heads/"+local) {
+		commits, err := g.executor.Run("git", "-C", dir, "log", "--oneline", ref+".."+local)
+		if err != nil {
+			return "", err
+		}
+		if commits = strings.TrimSpace(commits); commits != "" {
+			out = strings.TrimRight(out, "\n") + "\nlocal commits on " + local + " that will be dropped:\n" + commits + "\n"
+		}
+	}
+	return out, nil
+}
+
+// ForceReset checks out the default branch of the clone at dir and resets
+// it to ref (e.g. origin/main), throwing away uncommitted changes, untracked
+// files and any local commits on that branch. Other branches and ignored
+// files are kept. It returns the
+// commit the local default branch pointed at before, so it can be restored,
+// or "" if the branch did not exist.
+func (g *Git) ForceReset(dir, ref string) (string, error) {
+	local := strings.TrimPrefix(ref, "origin/")
+	previous := ""
+	if out, err := g.executor.Run("git", "-C", dir, "rev-parse", "--verify", "--quiet", "refs/heads/"+local); err == nil {
+		previous = strings.TrimSpace(out)
+	}
+	if _, err := g.executor.Run("git", "-C", dir, "checkout", "--quiet", "--force", "-B", local, ref); err != nil {
+		return "", err
+	}
+	// no -x: ignored files (wiki/, build output, .env) are kept
+	if _, err := g.executor.Run("git", "-C", dir, "clean", "--quiet", "--force", "-d"); err != nil {
+		return previous, err
+	}
+	return previous, nil
+}
+
+func pluralCommits(n int) string {
+	if n == 1 {
+		return "commit"
+	}
+	return "commits"
+}
+
 // DefaultBranch returns the remote-tracking ref of the clone's default
 // branch, e.g. origin/main.
 func (g *Git) DefaultBranch(dir string) (string, error) {

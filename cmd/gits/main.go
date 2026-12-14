@@ -22,22 +22,23 @@ import (
 	"github.com/kadinvanvalin/git-sync/internal/github"
 	"github.com/kadinvanvalin/git-sync/internal/gitlab"
 	"github.com/kadinvanvalin/git-sync/internal/list"
-	"github.com/kadinvanvalin/git-sync/internal/picker"
 )
 
 const longDescription = `gits keeps a local mirror of the GitLab/GitHub repos you care about.
 
   index    fetch the list of every project on your hosts, for fast search
-  watch    pick the projects and groups you care about from that list
-  sync     fetch watched clones, clone missing ones (with wikis), and delete
+  list     search everything indexed, select several, then watch, unwatch,
+           clone or open them in the browser
+  fetch    fetch watched clones, clone missing ones (with wikis), and delete
            unwatched clones that have no local-only work
-  changes  show recent commits across watched repos, offline
-  list     search everything indexed, then clone, watch or open it in the browser
+  pull     fetch watched clones and fast-forward the default branch where it
+           is checked out and clean, skipping anything else
+  log      show recent commits across watched repos, offline
   remote   open the current repo in the browser
 
-Clones live at ~/<host>/<group>/<repo>. sync only fetches, so your
-checked-out branches are never touched, and it never deletes a clone with
-uncommitted changes, unpushed commits or stashes.
+Clones live at ~/<host>/<group>/<repo>. fetch never touches your
+checked-out branches, pull only fast-forwards a clean default branch, and
+nothing deletes a clone with uncommitted changes, unpushed commits or stashes.
 Use -d to print the commands instead of running them.`
 
 type app struct {
@@ -50,6 +51,7 @@ type app struct {
 	started bool
 	since   string
 	patch   bool
+	force   bool
 	git     *git.Git
 	config  config.Config
 }
@@ -83,15 +85,15 @@ func (a *app) remote([]string) error {
 	return a.git.Remote()
 }
 
-// sync brings the clones on disk in line with the watch list: fetch the
+// fetch brings the clones on disk in line with the watch list: fetch the
 // watched clones, clone the missing ones (and their wikis), and delete the
 // clones that are no longer watched. The --no-* flags skip steps.
-func (a *app) sync([]string) error {
+func (a *app) fetch([]string) error {
 	if a.noFetch && a.noClone && a.noPrune {
 		return errors.New("--no-fetch, --no-clone and --no-prune together leave nothing to do")
 	}
 	if !a.noFetch || !a.noClone {
-		if err := a.syncWatched(); err != nil {
+		if err := a.fetchWatched(); err != nil {
 			return err
 		}
 	}
@@ -101,19 +103,23 @@ func (a *app) sync([]string) error {
 	return nil
 }
 
-func (a *app) syncWatched() error {
+func (a *app) fetchWatched() error {
 	repos, err := a.config.WatchedRepos()
 	if err != nil {
 		return err
 	}
 	fetched, failed, cloned := 0, 0, 0
-	for _, repo := range repos {
+	status := newStatusLine(!a.dryrun)
+	defer status.clear()
+	for i, repo := range repos {
+		name := repo.Host + "/" + repo.Slug + "/" + repo.RepoName
 		// maybe check if dir exists and delete if not a repo? idk
 		if !git.IsCloned(repo) {
 			if a.noClone {
 				continue
 			}
-			fmt.Printf("cloning %+v\n", repo)
+			status.clear()
+			fmt.Printf("cloning %s\n", name)
 			if err := a.git.CloneRepo(repo); err != nil {
 				return err
 			}
@@ -125,32 +131,142 @@ func (a *app) syncWatched() error {
 			if err != nil {
 				return err
 			}
+			status.set("[%d/%d] fetching %s", i+1, len(repos), name)
 			// a failed fetch only leaves this clone stale, so keep going
 			if err := a.git.Fetch(dir); err != nil {
 				failed++
-				fmt.Printf("could not fetch %s/%s/%s: %s\n", repo.Host, repo.Slug, repo.RepoName, firstLine(err.Error()))
+				status.clear()
+				fmt.Printf("could not fetch %s: %s\n", name, firstLine(err.Error()))
 			} else {
 				fetched++
 			}
 		}
 		if !a.noClone {
 			// backfill wikis for repos cloned before gits cloned them
+			if !git.HasWiki(repo) {
+				status.clear()
+			}
 			if err := a.git.CloneWiki(repo); err != nil {
 				return err
 			}
 		}
 	}
+	status.clear()
 	if !a.noFetch {
 		fmt.Printf("fetched %d %s", fetched, plural(fetched, "repo"))
 		if failed > 0 {
 			fmt.Printf(", %d failed", failed)
 		}
-		fmt.Println(", run `gits changes` to see what is new")
+		fmt.Println(", run `gits log` to see what is new")
 	}
 	if !a.noClone && cloned > 0 {
 		fmt.Printf("cloned %d %s\n", cloned, plural(cloned, "repo"))
 	}
 	return nil
+}
+
+// pull fetches every watched clone and fast-forwards its default branch
+// when that branch is checked out and clean. Anything else is skipped and
+// reported, so local work is never touched. It does not clone or prune.
+func (a *app) pull([]string) error {
+	repos, err := a.config.WatchedRepos()
+	if err != nil {
+		return err
+	}
+	// force marks skips that --force can resolve by resetting the clone
+	type skip struct {
+		name, dir, ref, reason string
+		force                  bool
+	}
+	var skips []skip
+	pulled, current, missing, commits := 0, 0, 0, 0
+	status := newStatusLine(!a.dryrun)
+	defer status.clear()
+	for i, repo := range repos {
+		name := repo.Host + "/" + repo.Slug + "/" + repo.RepoName
+		if !git.IsCloned(repo) {
+			missing++
+			continue
+		}
+		dir, err := git.ClonePath(repo)
+		if err != nil {
+			return err
+		}
+		status.set("[%d/%d] pulling %s", i+1, len(repos), name)
+		if err := a.git.Fetch(dir); err != nil {
+			skips = append(skips, skip{name: name, reason: "fetch failed: " + firstLine(err.Error())})
+			continue
+		}
+		ref, err := a.git.DefaultBranch(dir)
+		if err != nil {
+			skips = append(skips, skip{name: name, reason: firstLine(err.Error())})
+			continue
+		}
+		n, reason, err := a.git.FastForward(dir, ref)
+		switch {
+		case err != nil:
+			skips = append(skips, skip{name, dir, ref, firstLine(err.Error()), true})
+		case reason != "":
+			skips = append(skips, skip{name, dir, ref, reason, true})
+		case n == 0:
+			current++
+		default:
+			pulled++
+			commits += n
+			status.clear()
+			fmt.Printf("pulled %d %s into %s\n", n, plural(n, "commit"), name)
+		}
+	}
+	status.clear()
+	reset := 0
+	for _, s := range skips {
+		if !a.force || !s.force {
+			fmt.Printf("skipped %s: %s\n", s.name, s.reason)
+			continue
+		}
+		ok, err := a.forceReset(s.name, s.dir, s.ref, s.reason)
+		if err != nil {
+			fmt.Printf("could not reset %s: %s\n", s.name, firstLine(err.Error()))
+		}
+		if ok {
+			reset++
+		}
+	}
+	fmt.Printf("pulled %d %s (%d %s), %d up to date", pulled, plural(pulled, "repo"), commits, plural(commits, "commit"), current)
+	if a.force {
+		fmt.Printf(", %d reset", reset)
+	}
+	fmt.Printf(", %d skipped\n", len(skips)-reset)
+	if missing > 0 {
+		fmt.Printf("%d watched %s not cloned, run `gits fetch`\n", missing, plural(missing, "repo"))
+	}
+	return nil
+}
+
+// forceReset shows what resetting the clone at dir to ref would throw away,
+// asks, and resets it on yes. It reports whether the clone was reset.
+func (a *app) forceReset(name, dir, ref, reason string) (bool, error) {
+	fmt.Printf("\n%s: %s\n", name, reason)
+	out, err := a.git.ForceStatus(dir, ref)
+	if err != nil {
+		return false, err
+	}
+	fmt.Print(indent(out, "  "))
+	local := strings.TrimPrefix(ref, "origin/")
+	if !confirm(fmt.Sprintf("throw this away and reset %s to %s? [y/N] ", local, ref)) {
+		fmt.Printf("skipped %s\n", name)
+		return false, nil
+	}
+	previous, err := a.git.ForceReset(dir, ref)
+	if err != nil {
+		return false, err
+	}
+	fmt.Printf("reset %s to %s", name, ref)
+	if previous != "" {
+		fmt.Printf(" (%s was at %.12s)", local, previous)
+	}
+	fmt.Println()
+	return true, nil
 }
 
 func (a *app) index([]string) error {
@@ -199,170 +315,10 @@ func (a *app) index([]string) error {
 }
 
 func (a *app) list([]string) error {
-	return list.ViewProjects(a.git, a.config)
+	return list.ViewProjects(a.git, a.config, a.dryrun)
 }
 
-func (a *app) watchAdd(args []string) error {
-	var targets []config.WatchTarget
-	for _, arg := range args {
-		target, matches, err := a.config.ResolveWatchTarget(arg)
-		if err != nil {
-			return err
-		}
-		if matches == 0 {
-			fmt.Printf("note: nothing in the %s inventory matches %s yet, run `gits index` to fetch it\n", target.Host, target.Path)
-		}
-		targets = append(targets, target)
-	}
-
-	for _, target := range targets {
-		if a.dryrun {
-			fmt.Printf("would watch %s\n", target)
-			continue
-		}
-		added, err := a.config.Watch(target)
-		if err != nil {
-			return err
-		}
-		if added {
-			fmt.Printf("watching %s\n", target)
-		} else {
-			fmt.Printf("already watching %s\n", target)
-		}
-	}
-	if len(targets) > 0 && !a.dryrun {
-		fmt.Println("run `gits sync` to clone them")
-	}
-	return nil
-}
-
-func (a *app) watchRemove(args []string) error {
-	watched, err := a.config.WatchTargets()
-	if err != nil {
-		return err
-	}
-	var targets []config.WatchTarget
-	for _, arg := range args {
-		arg = strings.Trim(strings.Replace(arg, " ", "/", 1), "/")
-		i := slices.IndexFunc(watched, func(t config.WatchTarget) bool { return t.Host+"/"+t.Path == arg })
-		if i < 0 {
-			return fmt.Errorf("%s is not being watched, see `gits watch list`", arg)
-		}
-		targets = append(targets, watched[i])
-	}
-
-	for _, target := range targets {
-		if a.dryrun {
-			fmt.Printf("would stop watching %s\n", target)
-			continue
-		}
-		if _, err := a.config.Unwatch(target); err != nil {
-			return err
-		}
-		fmt.Printf("stopped watching %s\n", target)
-	}
-	if len(targets) > 0 && !a.dryrun {
-		fmt.Println("clones are left on disk, run `gits sync` to delete them")
-	}
-	return nil
-}
-
-func (a *app) watchList([]string) error {
-	watched, err := a.config.WatchTargets()
-	if err != nil {
-		return err
-	}
-	if len(watched) == 0 {
-		fmt.Println("nothing is being watched, run `gits watch` to pick some")
-	}
-	for _, target := range watched {
-		fmt.Println(target)
-	}
-	return nil
-}
-
-// watchSelect lists everything indexed and toggles the watch on what is picked.
-func (a *app) watchSelect([]string) error {
-	entries, err := a.config.WatchEntries()
-	if err != nil {
-		return err
-	}
-	if len(entries) == 0 {
-		fmt.Println("nothing indexed yet, run `gits index` first")
-		return nil
-	}
-
-	byLine := make(map[string]config.WatchEntry, len(entries))
-	lines := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		line := watchLine(entry)
-		byLine[line] = entry
-		lines = append(lines, line)
-	}
-	header := "tab to select several, enter to toggle watching\n" +
-		"downloaded = cloned but not watched, via group = watched through a parent group"
-	selected, ok, err := picker.Pick("Watch > ", "70%", lines, true, "--header="+header)
-	if err != nil || !ok {
-		return err
-	}
-
-	changed := false
-	for _, line := range selected {
-		entry := byLine[line]
-		switch entry.Status {
-		case config.StatusWatchedByGroup:
-			fmt.Printf("%s is watched through a parent group, unwatch that group instead\n", entry.WatchTarget)
-			continue
-		case config.StatusWatched:
-			if a.dryrun {
-				fmt.Printf("would stop watching %s\n", entry.WatchTarget)
-				continue
-			}
-			if _, err := a.config.Unwatch(entry.WatchTarget); err != nil {
-				return err
-			}
-			fmt.Printf("stopped watching %s\n", entry.WatchTarget)
-		default:
-			if a.dryrun {
-				fmt.Printf("would watch %s\n", entry.WatchTarget)
-				continue
-			}
-			if _, err := a.config.Watch(entry.WatchTarget); err != nil {
-				return err
-			}
-			fmt.Printf("watching %s\n", entry.WatchTarget)
-		}
-		changed = true
-	}
-	if changed {
-		fmt.Println("run `gits sync` to clone new ones and delete unwatched ones")
-	}
-	return nil
-}
-
-func watchLine(entry config.WatchEntry) string {
-	var status string
-	switch entry.Status {
-	case config.StatusWatched:
-		status = "watched"
-	case config.StatusWatchedByGroup:
-		status = "via group"
-	case config.StatusDownloaded:
-		status = "downloaded"
-	}
-	path := entry.Host + "/" + entry.Path
-	if entry.Kind == config.WatchGroup {
-		path += "/"
-		if entry.Total > 0 {
-			path += fmt.Sprintf("  (group, %d/%d cloned)", entry.Cloned, entry.Total)
-		} else {
-			path += "  (group)"
-		}
-	}
-	return fmt.Sprintf("%-10s  %s", status, path)
-}
-
-func (a *app) changes([]string) error {
+func (a *app) log([]string) error {
 	lookback, err := parseLookback(a.since)
 	if err != nil {
 		return err
@@ -414,7 +370,7 @@ func (a *app) changes([]string) error {
 		fmt.Println()
 	}
 	if missing > 0 {
-		fmt.Printf("%d watched %s not cloned, run `gits sync`\n", missing, plural(missing, "repo"))
+		fmt.Printf("%d watched %s not cloned, run `gits fetch`\n", missing, plural(missing, "repo"))
 	}
 	fmt.Printf("%d %s changed, %d %s since %s\n", changed, plural(changed, "repo"), total, plural(total, "commit"), since.Format("2006-01-02 15:04"))
 	return nil
@@ -449,6 +405,33 @@ func indent(s, prefix string) string {
 		}
 	}
 	return strings.Join(lines, "\n") + "\n"
+}
+
+// statusLine is a single line that is redrawn in place to show progress.
+// It only draws when stdout is a terminal, so piped output stays clean.
+// Call clear before printing anything else so the two do not mix.
+type statusLine struct {
+	enabled bool
+	drawn   bool
+}
+
+func newStatusLine(enabled bool) *statusLine {
+	return &statusLine{enabled: enabled && isTerminal(os.Stdout)}
+}
+
+func (s *statusLine) set(format string, args ...any) {
+	if !s.enabled {
+		return
+	}
+	fmt.Printf("\r\033[K"+format, args...)
+	s.drawn = true
+}
+
+func (s *statusLine) clear() {
+	if s.drawn {
+		fmt.Print("\r\033[K")
+		s.drawn = false
+	}
 }
 
 func firstLine(s string) string {
@@ -588,30 +571,26 @@ func (a *app) rootCommand() *cobra.Command {
 	root.Flags().BoolVarP(&a.output, "output", "o", false, "outputs to stdout instead of opening in browser")
 	root.Flags().BoolP("version", "V", false, "print version")
 
-	watch := a.command("watch", "pick projects and groups to watch from everything indexed, sync clones them", cobra.NoArgs, a.watchSelect)
-	watch.AddCommand(
-		a.command("add host/path...", "watch projects or groups by path", cobra.MinimumNArgs(1), a.watchAdd),
-		a.command("remove host/path...", "stop watching projects or groups by path", cobra.MinimumNArgs(1), a.watchRemove),
-		a.command("list", "show what is being watched", cobra.NoArgs, a.watchList),
-	)
+	fetchCmd := a.command("fetch", "fetch watched clones, clone missing ones (with wikis), and delete unwatched clones that have no local-only work", cobra.NoArgs, a.fetch)
+	fetchCmd.Flags().BoolVar(&a.noFetch, "no-fetch", false, "do not fetch clones that already exist")
+	fetchCmd.Flags().BoolVar(&a.noClone, "no-clone", false, "do not clone missing repos or wikis")
+	fetchCmd.Flags().BoolVar(&a.noPrune, "no-prune", false, "do not delete unwatched clones")
+	fetchCmd.Flags().BoolVarP(&a.yes, "yes", "y", false, "delete unwatched clones without asking")
 
-	sync := a.command("sync", "fetch watched clones, clone missing ones (with wikis), and delete unwatched clones that have no local-only work", cobra.NoArgs, a.sync)
-	sync.Flags().BoolVar(&a.noFetch, "no-fetch", false, "do not fetch clones that already exist")
-	sync.Flags().BoolVar(&a.noClone, "no-clone", false, "do not clone missing repos or wikis")
-	sync.Flags().BoolVar(&a.noPrune, "no-prune", false, "do not delete unwatched clones")
-	sync.Flags().BoolVarP(&a.yes, "yes", "y", false, "delete unwatched clones without asking")
+	logCmd := a.command("log", "show recent commits on the default branch of every watched repo, as of the last fetch (offline)", cobra.NoArgs, a.log)
+	logCmd.Flags().StringVarP(&a.since, "since", "s", "1d", "lookback window, e.g. 12h, 1d, 7d")
+	logCmd.Flags().BoolVarP(&a.patch, "patch", "p", false, "also show each commit's full message and diff")
 
-	changes := a.command("changes", "show recent commits on the default branch of every watched repo, as of the last sync (offline)", cobra.NoArgs, a.changes)
-	changes.Flags().StringVarP(&a.since, "since", "s", "1d", "lookback window, e.g. 12h, 1d, 7d")
-	changes.Flags().BoolVarP(&a.patch, "patch", "p", false, "also show each commit's full message and diff")
+	pullCmd := a.command("pull", "fetch watched clones and fast-forward each one's default branch when it is checked out and clean; anything else is skipped", cobra.NoArgs, a.pull)
+	pullCmd.Flags().BoolVarP(&a.force, "force", "f", false, "for each skipped clone, show its status and offer to throw away its changes and reset it to the default branch")
 
 	root.AddCommand(
-		watch,
-		changes,
+		logCmd,
+		pullCmd,
 		a.command("remote", "opens the repo in browser", cobra.NoArgs, a.remote),
 		a.command("index", "gets all new projects from gitlab/github and puts them in a toml for faster search", cobra.NoArgs, a.index),
-		a.command("list", "list of all projects gits knows about - so you can remote or clone them directly", cobra.NoArgs, a.list),
-		sync,
+		a.command("list", "search every indexed project and group, select several, then watch, unwatch, clone or open them", cobra.NoArgs, a.list),
+		fetchCmd,
 	)
 	return root
 }

@@ -37,45 +37,6 @@ func (t WatchTarget) String() string {
 	return fmt.Sprintf("%s/%s (%s)", t.Host, t.Path, kind)
 }
 
-// ResolveWatchTarget turns "host/path" into a watch target. The path is a
-// project when the host's inventory has it, otherwise a group (or, for
-// GitHub, a username). matches is how many inventory repos it covers.
-func (c Config) ResolveWatchTarget(arg string) (target WatchTarget, matches int, err error) {
-	remotes, err := c.Remotes()
-	if err != nil {
-		return target, 0, err
-	}
-	arg = strings.Trim(strings.Replace(arg, " ", "/", 1), "/")
-	for host := range remotes.Remotes {
-		if path, ok := strings.CutPrefix(arg, host+"/"); ok && path != "" {
-			target = WatchTarget{Host: host, Kind: WatchGroup, Path: strings.Trim(path, "/")}
-			break
-		}
-	}
-	if target.Host == "" {
-		return target, 0, fmt.Errorf("%q does not start with a known remote (%s)", arg,
-			strings.Join(slices.Sorted(maps.Keys(remotes.Remotes)), ", "))
-	}
-
-	groups, err := readInventory(target.Host)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return target, 0, err
-	}
-	settings := git.RemoteSettings{WatchGroups: []string{target.Path}}
-	for slug, projects := range groups {
-		for _, project := range projects {
-			repo := git.GitRepo{Host: target.Host, Slug: slug, RepoName: project}
-			if slug+"/"+project == target.Path {
-				return WatchTarget{Host: target.Host, Kind: WatchProject, Path: target.Path}, 1, nil
-			}
-			if IsWatched(repo, settings) {
-				matches++
-			}
-		}
-	}
-	return target, matches, nil
-}
-
 // WatchTargets lists every entry in every remote's watch lists.
 func (c Config) WatchTargets() ([]WatchTarget, error) {
 	remotes, err := c.Remotes()

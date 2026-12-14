@@ -4,9 +4,10 @@
 
 - 🔎 Index every project on your hosts and search it with fzf
 - 🎯 Watch the projects and groups you care about
-- 🔄 One `gits sync` fetches, clones and cleans up all of them
-- 📰 `gits changes` shows what landed across all of them, offline
-- 🛡️ Never touches your checked-out branches, never deletes local-only work
+- 🔄 One `gits fetch` fetches, clones and cleans up all of them
+- 📰 `gits log` shows what landed across all of them, offline
+- ⏩ `gits pull` fast-forwards every clean default branch
+- 🛡️ Never rewrites or merges your work, never deletes local-only work
 
 Clones live at `~/<host>/<group>/<repo>`, e.g. `~/gitlab.com/my-org/platform/service-a`.
 
@@ -46,7 +47,7 @@ last_pull = "2025-01-01T00:00:00Z"
 | `last_pull` | RFC3339 cutoff. On GitLab, `index` stops at projects created before it. Set it far back (e.g. `1970-01-01T00:00:00Z`) to index everything. |
 | `project_directory` | Required, but not used at the moment |
 
-You normally edit `watch_groups` / `watch_projects` with `gits watch` and leave them alone here.
+You normally edit `watch_groups` / `watch_projects` with `gits list` and leave them alone here.
 
 `gits index` writes the project list for each host to `~/.config/gits/<host>.toml`.
 
@@ -55,11 +56,10 @@ You normally edit `watch_groups` / `watch_projects` with `gits watch` and leave 
 | Command | What it does |
 |---|---|
 | `gits index` | Fetch the list of every project on your hosts |
-| `gits watch` | Pick projects and groups to watch from the index (fzf, tab to select several) |
-| `gits watch add/remove/list` | The same, by path: `gits watch add gitlab.com/my-org/platform` |
-| `gits sync` | Fetch watched clones, clone missing ones, delete unwatched ones |
-| `gits changes` | Recent commits across watched repos, offline |
-| `gits list` | Search every indexed project and group, then clone it, watch it or open it in the browser. Cloning a group clones every project under it that is not cloned yet. |
+| `gits fetch` | Fetch watched clones, clone missing ones, delete unwatched ones |
+| `gits pull` | Fetch watched clones and fast-forward each clean default branch |
+| `gits log` | Recent commits across watched repos, offline |
+| `gits list` | Search every indexed project and group (fzf, tab to select several), then watch, unwatch, clone or open all of them in the browser. Shows what is watched or already cloned. Cloning a group clones every project under it that is not cloned yet. |
 | `gits remote` | Open the current repo in the browser (`-o` prints the URL instead) |
 
 Add `-d` to any command to print the commands it would run without running them.
@@ -67,13 +67,13 @@ Add `-d` to any command to print the commands it would run without running them.
 A typical day:
 
 ```bash
-gits sync      # fetch everything you watch
-gits changes   # see what landed in the last 24h
+gits fetch     # fetch everything you watch
+gits log       # see what landed in the last 24h
 ```
 
-## Sync
+## Fetch
 
-`gits sync` brings the clones on disk in line with the watch list:
+`gits fetch` brings the clones on disk in line with the watch list:
 
 1. **fetch** every watched clone (updates `origin/*`, never your checked-out branches)
 2. **clone** watched repos that are missing, and backfill wikis
@@ -81,33 +81,55 @@ gits changes   # see what landed in the last 24h
    first, and keeps any clone with uncommitted changes, unpushed commits or stashes.
 
 ```bash
-gits sync                       # all three
-gits sync --no-prune            # never delete anything
-gits sync --no-fetch --no-clone # prune only
-gits sync -y                    # delete without asking
-gits -d sync                    # dry run: print what would happen
+gits fetch                       # all three
+gits fetch --no-prune            # never delete anything
+gits fetch --no-fetch --no-clone # prune only
+gits fetch -y                    # delete without asking
+gits -d fetch                    # dry run: print what would happen
 ```
 
-All git traffic to a host shares one SSH connection, so syncing dozens of
+All git traffic to a host shares one SSH connection, so fetching dozens of
 repos doesn't trip the host's connection rate limit.
 
-## Changes
+## Pull
 
-`gits changes` lists the commits from the last day on each watched clone's default
-branch (`origin/HEAD`, else `origin/main` / `origin/master`), grouped by repo.
-Repos with nothing new are left out. It only reads the local clones, so it is
-instant and works offline. Run `gits sync` first for fresh results.
+`gits pull` fetches every watched clone, then fast-forwards its default branch
+(`main` / `master`) to `origin`. It only does that when the default branch is
+checked out, there are no uncommitted changes to tracked files, and the update
+is a fast-forward. Every other clone is left alone and listed at the end with
+the reason (on another branch, uncommitted changes, local commits, ...). It
+does not clone missing repos or delete unwatched ones; that is `gits fetch`.
+
+`--force` (`-f`) goes through the skipped clones one at a time: it shows the
+`git status` and any local commits on the default branch, and asks before
+throwing them away. On yes it checks out the default branch and resets it to
+`origin`, discarding uncommitted changes, all untracked files and those local
+commits. Other branches and ignored files (including `wiki/`) are kept, and it
+prints where the default branch was so you can restore it with
+`git reset --hard <sha>`.
 
 ```bash
-gits changes            # last 24h
-gits changes --since 7d # also accepts Go durations like 12h or 90m
-gits changes -p         # also show each commit's full message and diff
+gits pull      # fast-forward what is safe, list the rest
+gits pull -f   # also offer to reset each skipped clone
+```
+
+## Log
+
+`gits log` lists the commits from the last day on each watched clone's default
+branch (`origin/HEAD`, else `origin/main` / `origin/master`), grouped by repo.
+Repos with nothing new are left out. It only reads the local clones, so it is
+instant and works offline. Run `gits fetch` first for fresh results.
+
+```bash
+gits log                # last 24h
+gits log --since 7d     # also accepts Go durations like 12h or 90m
+gits log -p             # also show each commit's full message and diff
 ```
 
 ## Wikis
 
-When gits clones a repo (`sync`, or Clone from `list`), it also clones
+When gits clones a repo (`fetch`, or Clone from `list`), it also clones
 the repo's wiki (`git@host:group/repo.wiki.git`) into `<repo>/wiki` and adds
 `/wiki/` to the repo's `.git/info/exclude`, so it never shows up in `git status`.
-Repos without a wiki are skipped. `sync` also backfills wikis for repos
+Repos without a wiki are skipped. `fetch` also backfills wikis for repos
 that were cloned before, and never deletes a clone whose wiki has unpushed work.
